@@ -1,0 +1,3 @@
+[submodule "analysis/gpufit-wgpu"]
+	path = analysis/gpufit-wgpu
+	url = https://github.com/vrbouza/gpufit-wgpu

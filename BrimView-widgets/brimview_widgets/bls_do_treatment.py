@@ -12,6 +12,7 @@ import scipy.optimize
 
 from .utils import catch_and_notify
 from .logging import logger
+from .environment import running_from_pyodide
 
 from .progress_widget import ProgressWidget
 from .bls_file_input import BlsFileInput
@@ -142,6 +143,33 @@ class BLSTreatOptions(pn.viewable.Viewer):
         )
 
 
+class _GpuFitResults:
+    """Wraps per-peak FitResults into the shape _save_bls_treatment() expects."""
+    def __init__(self, peak_results: list):
+        # FitResult.parameters shape: [n_fits, 4] = [A, x0, gamma, offset]
+        n_fits  = peak_results[0].parameters.shape[0]
+        n_peaks = len(peak_results)
+        self.amplitude = np.zeros((n_fits, n_peaks), np.float32)
+        self.shift     = np.zeros((n_fits, n_peaks), np.float32)
+        self.linewidth = np.zeros((n_fits, n_peaks), np.float32)
+        self.offset    = np.zeros((n_fits, n_peaks), np.float32)
+        for i, res in enumerate(peak_results):
+            self.amplitude[:, i] = res.parameters[:, 0]
+            self.shift[:, i]     = res.parameters[:, 1]
+            self.linewidth[:, i] = res.parameters[:, 2]
+            self.offset[:, i]    = res.parameters[:, 3]
+
+
+def _estimate_initial_params(data: np.ndarray, x_values: np.ndarray) -> np.ndarray:
+    offset    = np.min(data, axis=1)
+    amplitude = np.max(data, axis=1) - offset
+    peak_idx  = np.argmax(data, axis=1)
+    center    = x_values[peak_idx]
+    gamma     = np.full(len(data), abs(float(x_values[-1] - x_values[0])) / 4.0,
+                        dtype=np.float32)
+    return np.stack([amplitude, center, gamma, offset], axis=1).astype(np.float32)
+
+
 class BlsDoTreatment(pn.viewable.Viewer):
 
     peaks_for_treament = BrillouinPeaks()
@@ -178,6 +206,7 @@ class BlsDoTreatment(pn.viewable.Viewer):
 
         self.progress_widget = ProgressWidget(step_interval=100, min_interval=1)
         self.spectrum_processing_limit = None
+        self.bls_treat = None
 
     def button_click(self, event):
         """
@@ -185,6 +214,54 @@ class BlsDoTreatment(pn.viewable.Viewer):
         """
         logger.debug("Button clicked!")
         pn.state.execute(self.process_and_save_treatment)
+
+    def gpu_fit_click(self, event):
+        pn.state.execute(self.gpu_fit_and_save)
+
+    @catch_and_notify(prefix="<b>GPU fit + save: </b>")
+    async def gpu_fit_and_save(self):
+        await self._gpu_fit()
+        if running_from_pyodide:
+            # The JS-backed zarr file is read-only in Pyodide; writing analysis
+            # results back is not supported.  Skip the save step and just notify.
+            pn.state.notifications.success(
+                "<b>GPU fit complete.</b> Results are in memory.",
+                duration=5000,
+            )
+            self.bls_reload_file()
+        else:
+            await self._save_bls_treatment()
+
+    async def _gpu_fit(self):
+        if self._bls_treatment_lock.locked():
+            raise RuntimeError("Treatment is already running!")
+        async with self._bls_treatment_lock:
+            if self.bls_data is None:
+                return
+            from gpufit_wgpu import LMFitter, gpu_device   # lazy – only works in Pyodide
+
+            (PSD, frequency, PSD_units, frequency_units) = self.bls_data.get_PSD()
+            frequency = np.broadcast_to(frequency, PSD.shape)[0, :]
+
+            peaks: list[BrillouinPeakEstimate] = self.peaks_for_treament.peaks
+            self.progress_widget.start(total=len(peaks), task="GPU fitting")
+            device = await gpu_device()
+
+            peak_results = []
+            for i, peak in enumerate(peaks):
+                lo = peak.position - peak.fitting_window / 2
+                hi = peak.position + peak.fitting_window / 2
+                mask   = (frequency >= lo) & (frequency <= hi)
+                freq_w = frequency[mask].astype(np.float32)
+                psd_w  = PSD[:, mask].astype(np.float32)
+                n_fits, n_points = psd_w.shape
+                init_p = _estimate_initial_params(psd_w, freq_w)
+                fitter = LMFitter(device, n_fits=n_fits, n_points=n_points, model="lorentz")
+                peak_results.append(fitter.fit(psd_w, freq_w, init_p))
+                self.progress_widget.update(i + 1)
+
+            self.progress_widget.finish()
+            self.bls_treat = _GpuFitResults(peak_results)
 
     @catch_and_notify(prefix="<b>_process_and_save_treatment</b> - ")
     async def process_and_save_treatment(self):
@@ -462,12 +539,11 @@ class BlsDoTreatment(pn.viewable.Viewer):
 
     @param.depends("bls_data", watch=True)
     def _update_widget(self):
-        if self.bls_data is None:
-            self.mean_spectra_button.disabled = True
-            self.btn_process_data.disabled = True
-        else:
-            self.mean_spectra_button.disabled = False
-            self.btn_process_data.disabled = False
+        no_data = self.bls_data is None
+        self.mean_spectra_button.disabled = no_data
+        self.btn_process_data.disabled = no_data
+        self.btn_gpu_fit.disabled = no_data
+        if not no_data:
             (PSD, frequency, PSD_units, frequency_units) = self.bls_data.get_PSD()
             self.mean_spectra_n_samples.end = PSD.shape[0]
             self.mean_spectra_n_samples.start = 1
@@ -563,11 +639,19 @@ class BlsDoTreatment(pn.viewable.Viewer):
     def __panel__(self):
         """Use some fancier widget for some parameters"""
         self.btn_process_data = pn.widgets.Button(
-            name="Process Data",
+            name="Process Data (CPU)",
             button_type="primary",
             width=200,
             sizing_mode="stretch_width",
             on_click=self.button_click,
+            disabled=True,
+        )
+        self.btn_gpu_fit = pn.widgets.Button(
+            name="Re-fit with GPU",
+            button_type="success",
+            width=200,
+            sizing_mode="stretch_width",
+            on_click=self.gpu_fit_click,
             disabled=True,
         )
 
@@ -581,6 +665,8 @@ class BlsDoTreatment(pn.viewable.Viewer):
             disabled=True,
         )
 
+        fit_button = self.btn_gpu_fit if running_from_pyodide else self.btn_process_data
+
         return pn.FlexBox(
             pn.FlexBox(
                 self.plot_pane,
@@ -588,7 +674,6 @@ class BlsDoTreatment(pn.viewable.Viewer):
                 self.peaks_for_treament,
                 self.bls_options,
             ),
-            self.btn_process_data,
+            fit_button,
             self.progress_widget,
-            # title="Create new Treatment",
         )

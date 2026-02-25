@@ -12,10 +12,9 @@ from .debug_report_widget import DebugReport
 from .environment import running_from_pyodide
 from .bls_statistics import BlsStatistics
 
-# Keep treatment widget out of the wasm package
 if running_from_pyodide:
     from .browser_file_selectors import CustomJSFileInput
-    pass #JSFileInput needs to be in the main python file, not in the widgets package
+    from .bls_do_treatment import BlsDoTreatment
 else:
     from .browser_file_selectors import CustomJSFileInput
     from .local_file_selectors import TinkerFileSelector

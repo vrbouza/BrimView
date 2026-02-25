@@ -158,11 +158,25 @@ for overwrite in overwrite_package_path:
     lib_name, custom_url = overwrite
     patched_body = replace_library_with_url(patched_body, lib_name, custom_url)
 
-# === Step 2.5: Replace Pyodide version in worker script
+# === Step 2.5: Inject extra GPU package installs after main micropip.install
+print(">> Injecting extra GPU package installs (gpufit_wgpu, webgpu)...")
+_extra_pattern = re.compile(r'([ \t]*)(await\s+micropip\.install\s*\(\[.*?\]\);)', re.MULTILINE)
+_extra_match = _extra_pattern.search(patched_body)
+if not _extra_match:
+    raise RuntimeError("❌ Could not find main micropip.install to inject extra packages after.")
+_indent = _extra_match.group(1)  # match the same indentation as the existing install call
+extra_packages_injection = (
+    f'{_indent}await micropip.install(["gpufit_wgpu @ " + js.toAbsoluteUrl("./gpufit_wgpu-0.1.0-py3-none-any.whl")]);\n'
+    f'{_indent}await micropip.install(["webgpu==1.1.0"]);\n'
+)
+_insert_pos = _extra_match.end()
+patched_body = patched_body[:_insert_pos] + "\n" + extra_packages_injection + patched_body[_insert_pos:]
+
+# === Step 2.6: Replace Pyodide version in worker script
 print(">> Replacing Pyodide import as module in worker script...")
 patched_body = replace_pyodide_import(patched_body, pyodide_version)
 
-# === Step 2.6: Combine and save
+# === Step 2.7: Combine and save
 print(">> Saving patched worker script...")
 final_code = patched_body + "\n\n" + prepend_code.rstrip() + "\n\n" + injection_function + "\n\n" 
 pathlib.Path(worker_script).write_text(final_code)

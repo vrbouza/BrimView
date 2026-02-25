@@ -3,7 +3,6 @@ import subprocess
 import shutil
 import sys
 from pathlib import Path
-import platform
 
 # Paths
 ROOT = Path(__file__).parent.parent.resolve() # This file resides in {project}/src/
@@ -11,31 +10,19 @@ PYODIDE_DIR = ROOT / "pyodide"
 DEPENDENCIES = [
     ROOT / "./BrimView-widgets",
     ROOT / "../brimfile",
+    ROOT / "./analysis/gpufit-wgpu",
 ]
 
-def venv_python(path: Path) -> Path:
-    """Return the python executable inside a dependency's .venv."""
-    if platform.system() == "Windows":
-        return path / ".venv" / "Scripts" / "python.exe"
-    else:
-        return path / ".venv" / "bin" / "python"
-    
 def run(cmd, cwd):
     print(f"\n[RUN] {' '.join(cmd)} (in {cwd})")
     subprocess.check_call(cmd, cwd=cwd)
 
 def build_package(path: Path):
-    python_exe = venv_python(path)
-    if not python_exe.exists():        
-        print(f"Expected venv python not found: {python_exe}")
-        python_exe = venv_python(ROOT)
-        print(f"Using root venv python instead: {python_exe}")
-    
     dist = path / "dist"
     if dist.exists():
         shutil.rmtree(dist)
 
-    run([str(python_exe), "-m", "build"], cwd=path)
+    run(["uv", "build"], cwd=path)
 
     # pick the newest wheel
     wheels = sorted(dist.glob("*.whl"), key=lambda p: p.stat().st_mtime, reverse=True)

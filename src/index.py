@@ -181,7 +181,7 @@ def build_ui():
         )
 
         # Creating the treatment widget
-        TreamentWidget = TreamentWidget_webapp
+        TreamentWidget = brimview_widgets.BlsDoTreatment(FileSelector)
 
     else:  # We're in `panel serve` case
 
